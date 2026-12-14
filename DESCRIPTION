@@ -1,7 +1,7 @@
 Package: arima2
 Title: Likelihood Based Inference for ARIMA Modeling
-Version: 3.4.4
-Date: 2026-07-07
+Version: 3.5.0
+Date: 2026-11-24
 Authors@R: 
     c(
     person("Jesse", 
@@ -10,14 +10,17 @@ Authors@R:
            email = "jesse.wheeler@usu.edu"),
     person("Noel", 
            "McAllister", 
-           role = "aut",
+           role = "ctb",
            email = "noelmcp@umich.edu"),
     person("Dhajanae", 
            "Sylvertooth", 
-           role = "aut",
+           role = "ctb",
            email = "dsylvert@umich.edu"),
     person("Edward", 
            "Ionides", 
+           role = "ctb"),
+    person("Spencer", 
+           "Paternoster", 
            role = "ctb"),
     person("Brian", 
            "Ripley", 
@@ -35,25 +38,28 @@ Description: Estimating and analyzing auto regressive integrated moving average
     This package enables proper optimization of model likelihoods, which is a 
     necessary condition for performing likelihood ratio tests. This package 
     relies heavily on the source code of the arima() function of the 'stats' 
-    package. For more information, please see Jesse Wheeler and Edward L. 
-    Ionides (2025) <doi:10.1371/journal.pone.0333993>.
+    package. This package also includes capabilities for fitting ARIMA model for 
+    error terms in a linear model via maximizing the restricted likelihood 
+    function (REML). For more information, please see Jesse Wheeler and 
+    Edward L. Ionides (2025) <doi:10.1371/journal.pone.0333993>.
 License: GPL (>= 3)
 Encoding: UTF-8
-Suggests: testthat (>= 3.0.0)
+Suggests: testthat (>= 3.0.0), nlme (>= 3.1)
 Config/testthat/edition: 3
 Imports: ggplot2, methods
 Depends: R (>= 4.1.0)
 LazyData: true
 BugReports: https://github.com/jeswheel/arima2/issues/
-Config/roxygen2/version: 8.0.0
+Config/roxygen2/version: 8.1.1
 NeedsCompilation: yes
-Packaged: 2026-07-07 18:06:20 UTC; jessewheeler
+Packaged: 2026-12-14 19:57:10 UTC; jesse-wheeler
 Author: Jesse Wheeler [aut, cre, cph],
-  Noel McAllister [aut],
-  Dhajanae Sylvertooth [aut],
+  Noel McAllister [ctb],
+  Dhajanae Sylvertooth [ctb],
   Edward Ionides [ctb],
+  Spencer Paternoster [ctb],
   Brian Ripley [ctb] (Author of arima source code in stats package.),
   R Core Team [cph] (Author of arima source code in stats package.)
 Maintainer: Jesse Wheeler <jesse.wheeler@usu.edu>
 Repository: CRAN
-Date/Publication: 2026-07-07 19:40:28 UTC
+Date/Publication: 2026-12-14 20:20:08 UTC

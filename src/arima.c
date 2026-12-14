@@ -25,6 +25,9 @@
  *  https://www.R-project.org/Licenses/
  *
  *  Revised: Sep 29, 2023
+ *           Dec 01, 2026 -- Added shadow states for xreg -- REML. NOTE:
+ *                           This could be done for xreg -- MLE as well.
+ *                           Edit reviewed by Gemini - 4 neon
  */
 
 #ifdef HAVE_CONFIG_H
@@ -602,7 +605,7 @@ SEXP ARIMA_Gradtrans(SEXP in, SEXP sarma)
 
 
 SEXP
-ARIMA_Like(SEXP sy, SEXP mod, SEXP sUP, SEXP giveResid, SEXP usePrior)
+ARIMA_Like(SEXP sy, SEXP mod, SEXP sUP, SEXP giveResid, SEXP usePrior, SEXP sxreg)
 {
   SEXP sPhi = getListElement(mod, "phi"),
     sTheta = getListElement(mod, "theta"),
@@ -616,27 +619,67 @@ ARIMA_Like(SEXP sy, SEXP mod, SEXP sUP, SEXP giveResid, SEXP usePrior)
       TYPEOF(sP) != REALSXP || TYPEOF(sPn) != REALSXP)
     error(_("invalid argument type"));
 
-  SEXP res, nres, sResid = R_NilValue;
+  SEXP res, nres, sResid = R_NilValue, sS_WY = R_NilValue, sS_WW = R_NilValue;
   int n = LENGTH(sy), rd = LENGTH(sa), p = LENGTH(sPhi),
     q = LENGTH(sTheta), d = LENGTH(sDelta), r = rd - d;
   double *y = REAL(sy), *a = REAL(sa), *P = REAL(sP), *Pnew = REAL(sPn);
   double *phi = REAL(sPhi), *theta = REAL(sTheta), *delta = REAL(sDelta);
   double sumlog = 0.0, ssq = 0, *anew, *mm = NULL, *M;
-  int nu = 0;
+  int nu = 0, nprot = 0;
   Rboolean useResid = asLogical(giveResid);
   Rboolean useDiffuse = asLogical(usePrior);
   double *rsResid = NULL /* -Wall */;
 
+  int k;
+  double *W = NULL;
+
+  if (sxreg == R_NilValue) {
+    k = 0;
+  } else if (TYPEOF(sxreg) == REALSXP && nrows(sxreg) == n) {
+    k = ncols(sxreg);
+    W = REAL(sxreg);
+  } else {
+    error(_("invalid argument type"));
+  }
+
   anew = (double *) R_alloc(rd, sizeof(double));
   M = (double *) R_alloc(rd, sizeof(double));
+
+  // --- NEW: Intercept Penalty Variables ---
+  double *ssq_WY = NULL, *ssq_WW = NULL;
+  double *a_w = NULL, *anew_w = NULL, *resid_w = NULL;
+
+  if (k > 0) {
+    PROTECT(sS_WY = allocVector(REALSXP, k)); nprot++;
+    PROTECT(sS_WW = allocMatrix(REALSXP, k, k)); nprot++;
+    ssq_WY = REAL(sS_WY);
+    ssq_WW = REAL(sS_WW);
+    for (int i = 0; i < k; i++) ssq_WY[i] = 0.0;
+    for (int i = 0; i < k * k; i++) ssq_WW[i] = 0.0;
+
+    // Flattend 2D arrays of length rd * k, one per xreg column
+    a_w = (double *) R_alloc(rd * k, sizeof(double));
+    anew_w = (double *) R_alloc(rd * k, sizeof(double));
+    resid_w = (double *) R_alloc(k, sizeof(double));
+
+    // Initialize the shadow state to zero
+    for (int i = 0; i < rd * k; i++) {
+      a_w[i] = 0.0;
+      anew_w[i] = 0.0;
+    }
+  }
+  // ----------------------------------------
+
   if (d > 0) mm = (double *) R_alloc(rd * rd, sizeof(double));
 
   if (useResid) {
-    PROTECT(sResid = allocVector(REALSXP, n));
+    PROTECT(sResid = allocVector(REALSXP, n)); nprot++;
     rsResid = REAL(sResid);
   }
 
   for (int l = 0; l < n; l++) {
+
+    // a. Predict Next State for data 'a'
     for (int i = 0; i < r; i++) {
       double tmp = (i < r - 1) ? a[i + 1] : 0.0;
       if (i < p) tmp += phi[i] * a[0];
@@ -648,6 +691,26 @@ ARIMA_Like(SEXP sy, SEXP mod, SEXP sUP, SEXP giveResid, SEXP usePrior)
       for (int i = 0; i < d; i++) tmp += delta[i] * a[r + i];
       anew[r] = tmp;
     }
+
+    // b. Predict Next State for each regressor column c = 0 ... k-1
+    //    Follows the logic from set (a), but avoided if k = 0.
+    for (int c = 0; c < k; c++) {
+      double *ac = a_w + c * rd;  // index helpers for flattened array.
+      double *anewc = anew_w + c * rd;
+
+      for (int i = 0; i < r; i++) {
+        double tmp = (i < r - 1) ? ac[i + 1] : 0.0;
+        if (i < p) tmp += phi[i] * ac[0];
+        anewc[i] = tmp;
+      }
+      if (d > 0) {
+        for (int i = r + 1; i < rd; i++) anewc[i] = ac[i - 1];
+        double tmp = ac[0];
+        for (int i = 0; i < d; i++) tmp += delta[i] * ac[r + i];
+        anewc[r] = tmp;
+      }
+    }
+
     if (l > asInteger(sUP)) {
       if (d == 0) {
         for (int i = 0; i < r; i++) {
@@ -672,15 +735,15 @@ ARIMA_Like(SEXP sy, SEXP mod, SEXP sUP, SEXP giveResid, SEXP usePrior)
             if (i < r - 1) tmp += P[i + 1 + rd * j];
             mm[i + rd * j] = tmp;
           }
-          for (int j = 0; j < rd; j++) {
-            double tmp = P[rd * j];
-            for (int k = 0; k < d; k++)
-              tmp += delta[k] * P[r + k + rd * j];
-            mm[r + rd * j] = tmp;
-          }
-          for (int i = 1; i < d; i++)
-            for (int j = 0; j < rd; j++)
-              mm[r + i + rd * j] = P[r + i - 1 + rd * j];
+        for (int j = 0; j < rd; j++) {
+          double tmp = P[rd * j];
+          for (int k = 0; k < d; k++)
+            tmp += delta[k] * P[r + k + rd * j];
+          mm[r + rd * j] = tmp;
+        }
+        for (int i = 1; i < d; i++)
+          for (int j = 0; j < rd; j++)
+            mm[r + i + rd * j] = P[r + i - 1 + rd * j];
 
         /* Pnew = mmT' */
         for (int i = 0; i < r; i++)
@@ -690,15 +753,15 @@ ARIMA_Like(SEXP sy, SEXP mod, SEXP sUP, SEXP giveResid, SEXP usePrior)
             if (i < r - 1) tmp += mm[rd * (i + 1) + j];
             Pnew[j + rd * i] = tmp;
           }
-          for (int j = 0; j < rd; j++) {
-            double tmp = mm[j];
-            for (int k = 0; k < d; k++)
-              tmp += delta[k] * mm[rd * (r + k) + j];
-            Pnew[rd * r + j] = tmp;
-          }
-          for (int i = 1; i < d; i++)
-            for (int j = 0; j < rd; j++)
-              Pnew[rd * (r + i) + j] = mm[rd * (r + i - 1) + j];
+        for (int j = 0; j < rd; j++) {
+          double tmp = mm[j];
+          for (int k = 0; k < d; k++)
+            tmp += delta[k] * mm[rd * (r + k) + j];
+          Pnew[rd * r + j] = tmp;
+        }
+        for (int i = 1; i < d; i++)
+          for (int j = 0; j < rd; j++)
+            Pnew[rd * (r + i) + j] = mm[rd * (r + i - 1) + j];
         /* Pnew <- Pnew + (1 theta) %o% (1 theta) */
         for (int i = 0; i <= q; i++) {
           double vi = (i == 0) ? 1. : theta[i - 1];
@@ -707,10 +770,23 @@ ARIMA_Like(SEXP sy, SEXP mod, SEXP sUP, SEXP giveResid, SEXP usePrior)
         }
       }
     }
+
     if (!ISNAN(y[l])) {
+
       double resid = y[l] - anew[0];
-      for (int i = 0; i < d; i++)
+
+      // Safe merged loop strictly constrained to 'd' bounds
+      for (int i = 0; i < d; i++) {
         resid -= delta[i] * anew[r + i];
+      }
+
+      for (int c = 0; c < k; c++) {
+        double *anewc = anew_w + c * rd;
+        double rw = W[l + n * c] - anewc[0];
+        for (int i = 0; i < d; i++)
+          rw -= delta[i] * anewc[r + i];
+        resid_w[c] = rw;
+      }
 
       for (int i = 0; i < rd; i++) {
         double tmp = Pnew[i];
@@ -721,41 +797,94 @@ ARIMA_Like(SEXP sy, SEXP mod, SEXP sUP, SEXP giveResid, SEXP usePrior)
 
       double gain = M[0];
       for (int j = 0; j < d; j++) gain += delta[j] * M[r + j];
-      if(gain < 1e4 || !useDiffuse) {
+
+      if (gain < 1e4 || (d == 0 && !useDiffuse)) {
         nu++;
         ssq += resid * resid / gain;
         sumlog += log(gain);
+
+        // NEW c-loop for S_WY (length k) and upper triangle of S_WW (k x k)
+        for (int c1 = 0; c1 < k; c1++) {
+          double rw1_over_g = resid_w[c1] / gain;
+          ssq_WY[c1] += resid * rw1_over_g;
+          for (int c2 = c1; c2 < k; c2++) {
+            ssq_WW[c1 + k * c2] += rw1_over_g * resid_w[c2];
+          }
+        }
+
       }
       if (useResid) rsResid[l] = resid / sqrt(gain);
-      for (int i = 0; i < rd; i++)
+
+      // Update regressor states 'a_w' (uses ac / anewc a third time!)
+      for (int c = 0; c < k; c++) {
+        double *ac = a_w + c * rd;
+        double *anewc = anew_w + c * rd;
+        double rw_over_g = resid_w[c] / gain;
+        for (int i = 0; i < rd; i++)
+          ac[i] = anewc[i] + M[i] * rw_over_g;
+      }
+
+      // Safe merged loop for state update
+      for (int i = 0; i < rd; i++) {
         a[i] = anew[i] + M[i] * resid / gain;
+      }
+
       for (int i = 0; i < rd; i++)
         for (int j = 0; j < rd; j++)
           P[i + j * rd] = Pnew[i + j * rd] - M[i] * M[j] / gain;
-    } else {
-      for (int i = 0; i < rd; i++) a[i] = anew[i];
+
+    } else { // Missing Data Block
+      for (int i = 0; i < rd; i++) {
+        a[i] = anew[i];
+      }
+      for (int i = 0; i < rd * k; i++) {
+        a_w[i] = anew_w[i];
+      }
       for (int i = 0; i < rd * rd; i++) P[i] = Pnew[i];
       if (useResid) rsResid[l] = NA_REAL;
     }
   }
 
-  if (useResid) {
-    PROTECT(res = allocVector(VECSXP, 3));
+  for (int c1 = 0; c1 < k; c1++)
+    for (int c2 = c1 + 1; c2 < k; c2++)
+      ssq_WW[c2 + k * c1] = ssq_WW[c1 + k * c2];
+
+  if (k > 0) {
+    PROTECT(res = allocVector(VECSXP, 4)); nprot++;
     SET_VECTOR_ELT(res, 0, nres = allocVector(REALSXP, 3));
     REAL(nres)[0] = ssq;
     REAL(nres)[1] = sumlog;
     REAL(nres)[2] = (double) nu;
     SET_VECTOR_ELT(res, 1, sResid);
-    UNPROTECT(2);
+    SET_VECTOR_ELT(res, 2, sS_WW);
+    SET_VECTOR_ELT(res, 3, sS_WY);
+    SEXP nm = PROTECT(allocVector(STRSXP, 4)); nprot++;
+    SET_STRING_ELT(nm, 0, mkChar("values"));
+    SET_STRING_ELT(nm, 1, mkChar("resid"));
+    SET_STRING_ELT(nm, 2, mkChar("S_WW"));
+    SET_STRING_ELT(nm, 3, mkChar("S_WY"));
+    setAttrib(res, R_NamesSymbol, nm);
+    UNPROTECT(nprot);
+    return res;
+  } else if (useResid) {
+    PROTECT(res = allocVector(VECSXP, 2)); nprot++;
+    SET_VECTOR_ELT(res, 0, nres = allocVector(REALSXP, 3));
+    REAL(nres)[0] = ssq;
+    REAL(nres)[1] = sumlog;
+    REAL(nres)[2] = (double) nu;
+    SET_VECTOR_ELT(res, 1, sResid);
+    UNPROTECT(nprot);
     return res;
   } else {
     nres = allocVector(REALSXP, 3);
     REAL(nres)[0] = ssq;
     REAL(nres)[1] = sumlog;
     REAL(nres)[2] = (double) nu;
+    if (nprot) UNPROTECT(nprot);
     return nres;
   }
 }
+
 
 /* do differencing here */
 /* arma is p, q, sp, sq, ns, d, sd */

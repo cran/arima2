@@ -12,6 +12,14 @@
 #'    [stats::arima()] if argument \code{diffuseControl} is also set as TRUE.
 #'    \code{max_iters} is often not reached because the condition
 #'    \code{max_repeats} is typically achieved first.
+#' @param method Fitting method: maximum likelihood (ML), minimize conditional
+#'    sum-of-squares (CSS), or restricted maximum likelihood (REML). The default
+#'    (`"CSS-ML"`) finds starting values by CSS (minimizing the conditional sum
+#'     of squares) as a warm-start, followed by likelihood maximization. `"ML"`
+#'     directly maximizes the likelihood without the warm-restart, and is used
+#'     internally if missing values are present [stats::arima()]. `"REML"`
+#'     maximizes the restricted log-likelihood using a CSS warm-start on the
+#'     first iteration (when no missing values are present).
 #' @param max_repeats Integer. If the last \code{max_repeats} random starts did
 #'    not result in improved likelihoods, then stop the search. Each result of
 #'    the optim function is only considered to improve the likelihood if it does
@@ -84,7 +92,7 @@ arima <- function(x, order = c(0L, 0L, 0L),
                   seasonal = list(order = c(0L, 0L, 0L), period = NA),
                   xreg = NULL, include.mean = TRUE,
                   transform.pars = TRUE, fixed = NULL, init = NULL,
-                  method = c("CSS-ML", "ML", "CSS"),
+                  method = c("CSS-ML", "ML", "REML", "CSS"),
                   init_method = c("DL", "UnifRoots"),
                   n.cond,
                   SSinit = c("Rossignol2011", "Gardner1980"),
@@ -122,6 +130,9 @@ arima <- function(x, order = c(0L, 0L, 0L),
   #
   # (arima2) Date: Dec 6, 2022
   # Revised: Jan 23, 2023
+  #          Nov 24, 2026 - Added REML capabilities for ARMA.
+  #          Dec 01, 2026 - REML capabilities for ARIMAX; supported by
+  #                         Gemini 4 (Neon).
 
   "%+%" <- function(a, b) .Call(C_TSconv, a, b)
 
@@ -144,9 +155,16 @@ arima <- function(x, order = c(0L, 0L, 0L),
     mod
   }
 
-  arimaSS <- function(y, mod) {
+  arimaSS <- function(y, mod, W = NULL) {
     ## next call changes mod components a, P, Pn so beware!
-    .Call(C_ARIMA_Like, y, mod, 0L, TRUE, diffuseControl)
+    .Call(C_ARIMA_Like, y, mod, 0L, TRUE, diffuseControl, W)
+  }
+
+  # Helper to avoid Cholesky decomposition twice later on for sigma2 calculation.
+  reml_sigma2 <- function(val, n_used, k) {
+    R_chol <- chol(val$S_WW)
+    u <- forwardsolve(t(R_chol), val$S_WY)
+    (val$values[1L] - sum(u^2)) / (n_used - k)
   }
 
   ## the objective function called by optim()
@@ -157,18 +175,40 @@ arima <- function(x, order = c(0L, 0L, 0L),
     if(is.null(Z <- tryCatch(upARIMA(mod, trarma[[1L]], trarma[[2L]]),
                              error = function(e) NULL)))
       return(.Machine$double.xmax)# bad parameters giving error, e.g. in solve(.)
-    if(ncxreg > 0) x <- x - xreg %*% par[narma + (1L:ncxreg)]
+    if(!is_reml && ncxreg > 0) x <- x - xreg %*% par[narma + (1L:ncxreg)]
     ## next call changes Z components a, P, Pn so beware!
-    res <- .Call(C_ARIMA_Like, x, Z, 0L, FALSE, diffuseControl)
-    s2 <- res[1L]/res[3L]
-    0.5*(log(s2) + res[2L]/res[3L])
+    res <- .Call(C_ARIMA_Like, x, Z, 0L, FALSE, diffuseControl,
+                 if (is_reml) xreg else NULL)
+
+    if (!is_reml) {
+      s2 <- res[1L] / res[3L]
+      return(0.5 * (log(s2) + res[2L] / res[3L]))
+    } else {
+      S_YY <- res$values[1L]
+      log_det <- res$values[2L]
+      n_eff <- res$values[3L]
+
+      R_chol <- tryCatch(chol(res$S_WW), error = function(e) NULL)
+      if (is.null(R_chol)) return(.Machine$double.xmax)
+
+      log_det_SWW <- 2 * sum(log(diag(R_chol)))
+      u <- forwardsolve(t(R_chol), res$S_WY)
+      S_res <- S_YY - sum(u^2)
+      df <- n_eff - ncxreg
+      if (S_res <= 0 || df <= 0) return(.Machine$double.xmax)
+
+      s2_reml <- S_res / df
+      constants <- 0.5 * df * log(2 * pi) + 0.5 * df
+      return(0.5 * df * log(s2_reml) + 0.5 * log_det + 0.5 * log_det_SWW + constants)
+    }
   }
 
   armaCSS <- function(p) {
     par <- as.double(fixed)
     par[mask] <- p
     trarma <- .Call(C_ARIMA_transPars, par, arma, FALSE)
-    if(ncxreg > 0) x <- x - xreg %*% par[narma + (1L:ncxreg)]
+    if (!is_reml && ncxreg > 0L) x <- x - xreg %*% par[narma + (1L:ncxreg)]
+    else if (is_reml && ncxreg > 0L) x <- x - drop(xreg %*% beta_ols)
     res <- .Call(C_ARIMA_CSS, x, arma, trarma[[1L]], trarma[[2L]],
                  as.integer(ncond), FALSE)
     0.5 * log(res)
@@ -199,6 +239,8 @@ arima <- function(x, order = c(0L, 0L, 0L),
   if(NCOL(x) > 1L)
     stop("only implemented for univariate time series")
   method <- match.arg(method)
+  is_reml <- method == 'REML'
+
 
   x <- stats::as.ts(x)
   if(!is.numeric(x))
@@ -240,6 +282,13 @@ arima <- function(x, order = c(0L, 0L, 0L),
     Delta <- Delta %+% c(1, rep.int(0, seasonal$period-1), -1)
   Delta <- - Delta[-1L]
   nd <- order[2L] + seasonal$order[2L]
+
+  if (nd > 0L && !diffuseControl) {
+    warning("'diffuseControl = FALSE' is ignored for integrated models (d > 0 or D > 0).")
+    diffuseControl <- TRUE
+  }
+
+
   n.used <- sum(!is.na(x)) - length(Delta)
   if (is.null(xreg)) {
     ncxreg <- 0L
@@ -258,20 +307,36 @@ arima <- function(x, order = c(0L, 0L, 0L),
     xreg <- cbind(intercept = rep(1, n), xreg = xreg)
     ncxreg <- ncxreg + 1L
   }
-  if(method == "CSS-ML") {
-    anyna <- anyNA(x)
-    if(ncxreg) anyna <- anyna || anyNA(xreg)
-    if(anyna) method <- "ML"
+
+  if (is_reml && ncxreg == 0L) {
+    is_reml <- FALSE
+    method <- "CSS-ML"
+    warning("Using 'method = \"CSS-ML\"' because REML is equivalent to ML when no fixed effects are present.")
   }
 
-  if (method == "CSS" || method == "CSS-ML") {
+  use_css_init <- method %in% c("CSS-ML", "REML")
+  if (use_css_init) {
+    anyna <- anyNA(x)
+    if(ncxreg) anyna <- anyna || anyNA(xreg)
+    if (anyna) {
+      use_css_init <- FALSE
+      if (method == "CSS-ML") method <- "ML"
+    }
+  }
+
+  if (method == "CSS" || use_css_init) {
     ncond <- order[2L] + seasonal$order[2L] * seasonal$period
     ncond1 <- order[1L] + seasonal$period * seasonal$order[1L]
     ncond <- ncond + if(!missing(n.cond)) max(n.cond, ncond1) else ncond1
   } else ncond <- 0
 
-  if (is.null(fixed)) fixed <- rep(NA_real_, narma + ncxreg)
-  else if(length(fixed) != narma + ncxreg) stop("wrong length for 'fixed'")
+  npar_opt <- if (is_reml) narma else narma + ncxreg
+
+  # TODO: For REML, regression coefficients could be fixed, or not. Currently,
+  #   the logic here only checks if they aren't
+  if (is.null(fixed)) fixed <- rep(NA_real_, npar_opt)
+
+  else if(length(fixed) != npar_opt) stop("wrong length for 'fixed'")
   mask <- is.na(fixed)
 
   # If both 'fixed' and 'init' provided, check that they are
@@ -302,7 +367,7 @@ arima <- function(x, order = c(0L, 0L, 0L),
   parscale <- rep(1, narma)
   if (ncxreg) {
     cn <- colnames(xreg)
-    orig.xreg <- (ncxreg == 1L) || any(!mask[narma + 1L:ncxreg])
+    orig.xreg <- is_reml || (ncxreg == 1L) || any(!mask[narma + 1L:ncxreg])
     if (!orig.xreg) {
       S <- svd(stats::na.omit(xreg))
       xreg <- xreg %*% S$v
@@ -320,15 +385,27 @@ arima <- function(x, order = c(0L, 0L, 0L),
     fit <- if(length(dx) > ncol(dxreg))
       stats::lm(dx ~ dxreg - 1, na.action = stats::na.omit)
     else list(rank = 0L)
+
+    if (is_reml && nd > 0L) {
+      if (qr(stats::na.omit(dxreg))$rank < ncol(dxreg)) stop("Differenced regressors are not full-rank")
+    }
+
     if(fit$rank == 0L) {
       ## Degenerate model. Proceed anyway so as not to break old code
       fit <- stats::lm(x ~ xreg - 1, na.action = stats::na.omit)
     }
     isna <- is.na(x) | apply(xreg, 1L, anyNA)
     n.used <- sum(!isna) - length(Delta)
-    init0 <- c(init0, coef(fit))
-    ses <- summary(fit)$coefficients[, 2L]
-    parscale <- c(parscale, 10 * ses)
+    if (is_reml && anyNA(xreg)) {
+      x[apply(xreg, 1L, anyNA)] <- NA_real_
+    }
+    beta_ols <- coef(fit)
+    beta_ols[is.na(beta_ols)] <- 0
+    if (!is_reml) {
+      init0 <- c(init0, beta_ols)
+      ses <- summary(fit)$coefficients[, 2L]
+      parscale <- c(parscale, 10 * ses)
+    }
   }
   if (n.used <= 0) stop("too few non-missing observations")
 
@@ -377,7 +454,8 @@ arima <- function(x, order = c(0L, 0L, 0L),
     value <- 2 * n.used * res$value + n.used + n.used * log(2 * pi)
     all_values <- value
   } else {
-    if (method == "CSS-ML") {
+    if (use_css_init) {
+
       res <- if(no.optim)
         list(convergence=0L, par=numeric(), value=armaCSS(numeric()))
       else
@@ -395,6 +473,10 @@ arima <- function(x, order = c(0L, 0L, 0L),
     }
 
     # Start of ML estimation
+
+    # TODO: Missing values in xreg? We want to mask those rose so the C filter skips them.
+    # TODO: Where to use npar_opt?
+    h_scale <- if (is_reml) 1 else n.used
 
     best_value <- Inf
     best_coef <- coef
@@ -458,19 +540,30 @@ arima <- function(x, order = c(0L, 0L, 0L),
           ## stationarity region
           A <- .Call(C_ARIMA_Gradtrans, as.double(best_coef), arma)
           A <- A[mask, mask]
-          best_var <- crossprod(A, solve(best_res$hessian * n.used, A))
+          best_var <- crossprod(A, solve(best_res$hessian * h_scale, A))
           best_coef <- .Call(C_ARIMA_undoPars, best_coef, arma)
-        } else best_var <- if(no.optim) numeric() else solve(best_res$hessian * n.used)
+        } else best_var <- if(no.optim) numeric() else solve(best_res$hessian * h_scale)
 
         best_trarma <- .Call(C_ARIMA_transPars, best_coef, arma, FALSE)
         best_mod <- stats::makeARIMA(best_trarma[[1L]], best_trarma[[2L]], Delta, kappa, SSinit)
-        best_val <- if(ncxreg > 0L)
+        best_val <- if (is_reml) {
+          arimaSS(x, best_mod, W = xreg)
+        } else if (ncxreg > 0L) {
           arimaSS(x - xreg %*% best_coef[narma + (1L:ncxreg)], best_mod)
-        else arimaSS(x, best_mod)
+        } else {
+          arimaSS(x, best_mod)
+        }
 
-        best_sigma2 <- best_val[[1L]][1L]/n.used
-        best_value <- 2 * n.used * best_res$value + n.used + n.used * log(2 * pi)
+        if (is_reml) {
+          best_sigma2 <- reml_sigma2(best_val, n.used, ncxreg)
+          best_value <- 2 * best_res$value
+        } else {
+          best_sigma2 <- best_val[[1L]][1L] / n.used
+          best_value <- 2 * n.used * best_res$value + n.used + n.used * log(2 * pi)
+        }
+
         all_values <- c(all_values, best_value)
+        if (no.optim) break
       } else {  # New starting value
 
         # Many things can go wrong when using a random starting point as
@@ -487,7 +580,7 @@ arima <- function(x, order = c(0L, 0L, 0L),
             {
               #### START
 
-              if (include.mean) {
+              if (include.mean && !is_reml) {
                 new_init <- init
                 new_init[mask] <- .sample_ARMA_coef(
                   arma = arma,
@@ -557,16 +650,27 @@ arima <- function(x, order = c(0L, 0L, 0L),
                 ## stationarity region
                 A <- .Call(C_ARIMA_Gradtrans, as.double(coef), arma)
                 A <- A[mask, mask]
-                var <- crossprod(A, solve(res$hessian * n.used, A))
+                var <- crossprod(A, solve(res$hessian * h_scale, A))
                 coef <- .Call(C_ARIMA_undoPars, coef, arma)
-              } else var <- if(no.optim) numeric() else solve(res$hessian * n.used)
+              } else var <- if(no.optim) numeric() else solve(res$hessian * h_scale)
               trarma <- .Call(C_ARIMA_transPars, coef, arma, FALSE)
               mod <- stats::makeARIMA(trarma[[1L]], trarma[[2L]], Delta, kappa, SSinit)
-              val <- if(ncxreg > 0L)
+
+              val <- if (is_reml) {
+                arimaSS(x, mod, W = xreg)
+              } else if (ncxreg > 0L) {
                 arimaSS(x - xreg %*% coef[narma + (1L:ncxreg)], mod)
-              else arimaSS(x, mod)
-              sigma2 <- val[[1L]][1L]/n.used
-              value <- 2 * n.used * res$value + n.used + n.used * log(2 * pi)
+              } else {
+                arimaSS(x, mod)
+              }
+
+              if (is_reml) {
+                sigma2 <- reml_sigma2(val, n.used, ncxreg)
+                value <- 2 * res$value
+              } else {
+                sigma2 <- val[[1L]][1L] / n.used
+                value <- 2 * n.used * res$value + n.used + n.used * log(2 * pi)
+              }
 
               list(
                 i_trarma = trarma,
@@ -678,7 +782,7 @@ arima <- function(x, order = c(0L, 0L, 0L),
   }  # End of ML Estimation
 
   # value <- 2 * n.used * res$value + n.used + n.used * log(2 * pi)
-  aic <- if(method != "CSS") value + 2*sum(mask) + 2 else NA
+  aic <- if (method != "CSS" && !is_reml) value + 2 * sum(mask) + 2 else NA
   nm <- NULL
   if (arma[1L] > 0L) nm <- c(nm, paste0("ar", 1L:arma[1L]))
   if (arma[2L] > 0L) nm <- c(nm, paste0("ma", 1L:arma[2L]))
@@ -693,6 +797,21 @@ arima <- function(x, order = c(0L, 0L, 0L),
       A[ind, ind] <- S$v
       A <- A[mask, mask]
       var <- A %*% var %*% t(A)
+    }
+  }
+  if (is_reml && ncxreg > 0L) {
+    R_chol <- chol(val$S_WW)
+    alpha_hat <- drop(backsolve(R_chol, forwardsolve(t(R_chol), val$S_WY)))
+    var_alpha <- sigma2 * chol2inv(R_chol)
+    val <- arimaSS(x - drop(xreg %*% alpha_hat), mod, W = NULL)
+    coef <- c(coef, alpha_hat)
+    mask <- c(mask, rep(TRUE, ncxreg))
+    if (!no.optim) {
+      k_arma <- nrow(var)
+      var_full <- matrix(0, k_arma + ncxreg, k_arma + ncxreg)
+      var_full[seq_len(k_arma), seq_len(k_arma)] <- var
+      var_full[k_arma + seq_len(ncxreg), k_arma + seq_len(ncxreg)] <- var_alpha
+      var <- var_full
     }
   }
   names(coef) <- nm

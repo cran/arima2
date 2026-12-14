@@ -13,7 +13,7 @@ arima(
   transform.pars = TRUE,
   fixed = NULL,
   init = NULL,
-  method = c("CSS-ML", "ML", "CSS"),
+  method = c("CSS-ML", "ML", "REML", "CSS"),
   init_method = c("DL", "UnifRoots"),
   n.cond,
   SSinit = c("Rossignol2011", "Gardner1980"),
@@ -87,10 +87,14 @@ arima(
     regression coefficients.  Values already specified in \code{fixed}
     will be ignored.}
 
-\item{method}{fitting method: maximum likelihood or minimize
-    conditional sum-of-squares.  The default (unless there are missing
-    values) is to use conditional-sum-of-squares to find starting
-    values, then maximum likelihood.  Can be abbreviated.}
+\item{method}{Fitting method: maximum likelihood (ML), minimize conditional
+sum-of-squares (CSS), or restricted maximum likelihood (REML). The default
+(\code{"CSS-ML"}) finds starting values by CSS (minimizing the conditional sum
+of squares) as a warm-start, followed by likelihood maximization. \code{"ML"}
+directly maximizes the likelihood without the warm-restart, and is used
+internally if missing values are present \code{\link[stats:arima]{stats::arima()}}. \code{"REML"}
+maximizes the restricted log-likelihood using a CSS warm-start on the
+first iteration (when no missing values are present).}
 
 \item{init_method}{Method used to randomly sample parameter initializations.
 \code{init_method = "DL"} will sample parameters using the Durbin-Levinson
